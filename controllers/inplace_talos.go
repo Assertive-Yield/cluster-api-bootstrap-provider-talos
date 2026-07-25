@@ -9,6 +9,8 @@ import (
 	"context"
 	"fmt"
 	"net/netip"
+	"strings"
+	"time"
 
 	"github.com/cosi-project/runtime/pkg/resource"
 	machineapi "github.com/siderolabs/talos/pkg/machinery/api/machine"
@@ -21,6 +23,15 @@ import (
 	capiv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 )
+
+// Default in-place apply mode for Talos ApplyConfiguration. AUTO reboots the
+// node only when the change requires it; NO_REBOOT fails instead of rebooting.
+// Overridden via --in-place-apply-mode / TALOS_IN_PLACE_APPLY_MODE.
+var inPlaceApplyMode = machineapi.ApplyConfigurationRequest_AUTO
+
+// inPlaceApplyConvergeTimeout bounds post-apply verification, including time
+// spent waiting for apid after an AUTO/REBOOT reboot.
+const inPlaceApplyConvergeTimeout = 10 * time.Minute
 
 // inPlaceApplier applies a fully rendered machine configuration to a live
 // node. Split behind an interface so the UpdateMachine hook can be tested
@@ -35,9 +46,45 @@ type inPlaceApplier interface {
 // logged or embedded in errors.
 type talosAPIApplier struct {
 	client client.Client
+	mode   machineapi.ApplyConfigurationRequest_Mode
+}
+
+func newTalosAPIApplier(c client.Client) *talosAPIApplier {
+	return &talosAPIApplier{client: c, mode: inPlaceApplyMode}
+}
+
+// SetInPlaceApplyMode sets the package-wide Talos apply mode used by new
+// appliers (UpdateMachine hook and TalosConfig UpdateInProgress path).
+func SetInPlaceApplyMode(mode machineapi.ApplyConfigurationRequest_Mode) {
+	inPlaceApplyMode = mode
+}
+
+// ParseInPlaceApplyMode maps CLI/env values to Talos ApplyConfiguration modes.
+func ParseInPlaceApplyMode(s string) (machineapi.ApplyConfigurationRequest_Mode, error) {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "", "auto":
+		return machineapi.ApplyConfigurationRequest_AUTO, nil
+	case "no-reboot", "noreboot", "no_reboot":
+		return machineapi.ApplyConfigurationRequest_NO_REBOOT, nil
+	case "reboot":
+		return machineapi.ApplyConfigurationRequest_REBOOT, nil
+	case "staged":
+		return machineapi.ApplyConfigurationRequest_STAGED, nil
+	default:
+		return 0, fmt.Errorf("invalid in-place-apply-mode %q (want auto|no-reboot|reboot|staged)", s)
+	}
 }
 
 func (a *talosAPIApplier) Apply(ctx context.Context, cluster *capiv1.Cluster, machine *capiv1.Machine, desiredConfig []byte) error {
+	mode := a.mode
+	if mode == 0 && inPlaceApplyMode != 0 {
+		mode = inPlaceApplyMode
+	}
+	if mode == 0 {
+		// Proto zero value is REBOOT; prefer AUTO unless explicitly configured.
+		mode = machineapi.ApplyConfigurationRequest_AUTO
+	}
+
 	nodeIP, err := machineNodeAddress(machine)
 	if err != nil {
 		return err
@@ -73,28 +120,82 @@ func (a *talosAPIApplier) Apply(ctx context.Context, cluster *capiv1.Cluster, ma
 		return nil
 	}
 
-	// NO_REBOOT: the apply fails instead of rebooting an in-service node when
-	// the change cannot be applied live; the operator then falls back to a
-	// rolling recreate (generation bump).
-	_, err = c.ApplyConfiguration(nodeCtx, &machineapi.ApplyConfigurationRequest{
+	// AUTO: reboot only if the change requires it.
+	// NO_REBOOT: fail if a reboot would be required.
+	// REBOOT: always reboot after apply.
+	// STAGED: write for next boot only (no live convergence expected).
+	_, applyErr := c.ApplyConfiguration(nodeCtx, &machineapi.ApplyConfigurationRequest{
 		Data: desiredConfig,
-		Mode: machineapi.ApplyConfigurationRequest_NO_REBOOT,
+		Mode: mode,
 	})
-	if err != nil {
-		return fmt.Errorf("apply configuration failed (node %s): %w", nodeIP, err)
+
+	if mode == machineapi.ApplyConfigurationRequest_STAGED {
+		if applyErr != nil {
+			return fmt.Errorf("apply configuration failed (node %s, mode staged): %w", nodeIP, applyErr)
+		}
+
+		// Staged config is not active until reboot — do not wait for live match.
+		return nil
 	}
 
-	// Verify convergence.
-	live, err = a.liveConfig(nodeCtx, c)
-	if err != nil {
-		return err
-	}
+	// AUTO/REBOOT may reboot the node: ApplyConfiguration can return an error
+	// if apid drops mid-flight. Prefer convergence over the RPC error.
+	if err := a.waitConfigConverged(ctx, c, nodeIP, desired); err != nil {
+		if applyErr != nil {
+			return fmt.Errorf("apply configuration failed (node %s, mode %s): %w (convergence: %v)",
+				nodeIP, mode.String(), applyErr, err)
+		}
 
-	if !bytes.Equal(live, desired) {
-		return fmt.Errorf("configuration did not converge after apply on node %s", nodeIP)
+		return fmt.Errorf("configuration did not converge after apply on node %s (mode %s): %w",
+			nodeIP, mode.String(), err)
 	}
 
 	return nil
+}
+
+// waitConfigConverged polls live machine config until it matches desired or
+// the deadline expires. Tolerates transient apid unavailability during reboot.
+func (a *talosAPIApplier) waitConfigConverged(
+	ctx context.Context,
+	c *talosclient.Client,
+	nodeIP string,
+	desired []byte,
+) error {
+	deadline := time.Now().Add(inPlaceApplyConvergeTimeout)
+	nodeCtx := talosclient.WithNode(ctx, nodeIP)
+
+	var lastErr error
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		if time.Now().After(deadline) {
+			if lastErr != nil {
+				return fmt.Errorf("timed out after %s: %w", inPlaceApplyConvergeTimeout, lastErr)
+			}
+
+			return fmt.Errorf("timed out after %s waiting for config convergence on %s",
+				inPlaceApplyConvergeTimeout, nodeIP)
+		}
+
+		live, err := a.liveConfig(nodeCtx, c)
+		if err != nil {
+			// Node rebooting or apid temporarily unreachable.
+			lastErr = err
+		} else if bytes.Equal(live, desired) {
+			return nil
+		} else {
+			lastErr = fmt.Errorf("live config still differs from desired")
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
 }
 
 // clientConfig loads the cluster talosconfig (maintained by

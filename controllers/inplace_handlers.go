@@ -8,6 +8,7 @@ import (
 	"context"
 	"encoding/json"
 	"fmt"
+	"time"
 
 	"github.com/go-logr/logr"
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
@@ -60,7 +61,7 @@ func NewInPlaceUpdateHandler(c client.Client, log logr.Logger) *InPlaceUpdateHan
 			Client: c,
 			Log:    log,
 		},
-		applier: &talosAPIApplier{client: c},
+		applier: newTalosAPIApplier(c),
 		state:   newInPlaceStateTracker(),
 		log:     log,
 	}
@@ -244,9 +245,14 @@ func (h *InPlaceUpdateHandler) UpdateMachine(ctx context.Context, req *runtimeho
 // runUpdate renders and applies the configuration in the background; the
 // polling UpdateMachine calls observe the outcome through the state tracker.
 // Uses h.applier so unit tests can inject a fake without exercising Talos API.
+//
+// Timeout covers AUTO/REBOOT apply modes that may reboot the node before
+// config verification succeeds.
 func (h *InPlaceUpdateHandler) runUpdate(key string, scope *TalosConfigScope, machine *capiv1.Machine) {
 	// independent context: the hook request that spawned this returns immediately
-	ctx := context.Background()
+	ctx, cancel := context.WithTimeout(context.Background(), inPlaceApplyConvergeTimeout+2*time.Minute)
+	defer cancel()
+
 	log := h.log.WithValues("machine", key)
 
 	rendered, err := h.reconciler.renderBootstrapData(ctx, scope)

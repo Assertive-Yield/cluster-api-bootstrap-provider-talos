@@ -230,7 +230,7 @@ func (r *TalosConfigReconciler) applyInPlace(ctx context.Context, scope *TalosCo
 		return fmt.Errorf("render: %w", err)
 	}
 
-	applier := &talosAPIApplier{client: r.Client}
+	applier := newTalosAPIApplier(r.Client)
 	if err := applier.Apply(ctx, scope.Cluster, machine, []byte(rendered.BootstrapData)); err != nil {
 		return fmt.Errorf("apply: %w", err)
 	}

@@ -24,6 +24,7 @@ spec:
             - "--diagnostics-address=${CAPI_DIAGNOSTICS_ADDRESS:=:8443}"
             - "--insecure-diagnostics=${CAPI_INSECURE_DIAGNOSTICS:=false}"
             - "--enable-in-place-updates=${TALOS_IN_PLACE_UPDATES:=false}"
+            - "--in-place-apply-mode=${TALOS_IN_PLACE_APPLY_MODE:=auto}"
           image: controller:latest
           imagePullPolicy: Always
           name: manager

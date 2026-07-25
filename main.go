@@ -47,6 +47,7 @@ var (
 	webhookCertDir       string
 	enableInPlaceUpdates bool
 	inPlaceUpdatesPort   int
+	inPlaceApplyModeStr  string
 	managerOptions       = flags.ManagerOptions{}
 	logOptions           = logs.NewOptions()
 )
@@ -75,6 +76,9 @@ func InitFlags(fs *pflag.FlagSet) {
 	fs.IntVar(&inPlaceUpdatesPort, "in-place-updates-port", 9445,
 		"Port for the in-place update runtime extension server. Serves with the webhook certificates.")
 
+	fs.StringVar(&inPlaceApplyModeStr, "in-place-apply-mode", "auto",
+		"Talos ApplyConfiguration mode for in-place updates: auto (reboot only if required), no-reboot, reboot, staged. Also used by the TalosConfig UpdateInProgress controller path.")
+
 	flags.AddManagerOptions(fs, &managerOptions)
 
 	feature.MutableGates.AddFlag(fs)
@@ -92,6 +96,15 @@ func main() {
 
 	// klog.Background will automatically use the right logger.
 	ctrl.SetLogger(klog.Background())
+
+	applyMode, err := controllers.ParseInPlaceApplyMode(inPlaceApplyModeStr)
+	if err != nil {
+		setupLog.Error(err, "invalid --in-place-apply-mode")
+		os.Exit(1)
+	}
+
+	controllers.SetInPlaceApplyMode(applyMode)
+	setupLog.Info("in-place apply mode", "mode", applyMode.String())
 
 	// Machine and cluster operations can create enough events to trigger the event recorder spam filter
 	// Setting the burst size higher ensures all events will be recorded and submitted to the API
