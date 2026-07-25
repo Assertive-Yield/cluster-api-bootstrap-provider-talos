@@ -23,6 +23,7 @@ spec:
             - "--feature-gates=MachinePool=${EXP_MACHINE_POOL:=false}"
             - "--diagnostics-address=${CAPI_DIAGNOSTICS_ADDRESS:=:8443}"
             - "--insecure-diagnostics=${CAPI_INSECURE_DIAGNOSTICS:=false}"
+            - "--enable-in-place-updates=${TALOS_IN_PLACE_UPDATES:=false}"
           image: controller:latest
           imagePullPolicy: Always
           name: manager
@@ -32,6 +33,9 @@ spec:
               protocol: TCP
             - containerPort: 8443
               name: metrics
+              protocol: TCP
+            - containerPort: 9445
+              name: in-place
               protocol: TCP
           readinessProbe:
             httpGet:

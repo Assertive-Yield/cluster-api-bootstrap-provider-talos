@@ -6,7 +6,13 @@ metadata:
   namespace: system
 spec:
   ports:
-    - port: 443
+    - name: webhook
+      port: 443
       targetPort: 9443
+    # In-place update runtime extension (same serving certificate: the
+    # ExtensionConfig targets this service, so the cert SANs match).
+    - name: in-place-updates
+      port: 9445
+      targetPort: 9445
   selector:
     control-plane: controller-manager
