@@ -22,9 +22,9 @@ import (
 	corev1 "k8s.io/api/core/v1"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	"k8s.io/apimachinery/pkg/types"
-	capiv1 "sigs.k8s.io/cluster-api/api/v1beta1"
-	"sigs.k8s.io/cluster-api/util/conditions"
-	"sigs.k8s.io/cluster-api/util/patch"
+	capiv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	"sigs.k8s.io/cluster-api/util/deprecated/v1beta1/conditions"
+	"sigs.k8s.io/cluster-api/util/deprecated/v1beta1/patch"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
 	bootstrapv1alpha3 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1alpha3"
@@ -72,7 +72,7 @@ func createCluster(ctx context.Context, t *testing.T, c client.Client, namespace
 
 	if spec == nil {
 		spec = &capiv1.ClusterSpec{
-			ClusterNetwork: &capiv1.ClusterNetwork{},
+			ClusterNetwork: capiv1.ClusterNetwork{},
 			ControlPlaneEndpoint: capiv1.APIEndpoint{
 				Host: clusterName + ".host",
 				Port: 12345,
@@ -115,17 +115,16 @@ func createMachine(ctx context.Context, t *testing.T, c client.Client, cluster *
 		Spec: capiv1.MachineSpec{
 			ClusterName: cluster.Name,
 			Bootstrap: capiv1.Bootstrap{
-				ConfigRef: &corev1.ObjectReference{
-					Kind:       "TalosConfig",
-					APIVersion: bootstrapv1alpha3.GroupVersion.String(),
-					Name:       talosconfig.GetName(),
-					Namespace:  talosconfig.GetNamespace(),
-					UID:        talosconfig.GetUID(),
+				ConfigRef: capiv1.ContractVersionedObjectReference{
+					Kind:     "TalosConfig",
+					APIGroup: bootstrapv1alpha3.GroupVersion.Group,
+					Name:     talosconfig.GetName(),
 				},
 			},
-			InfrastructureRef: corev1.ObjectReference{
-				Name:      generateName(t, "infrastructure"),
-				Namespace: cluster.Namespace,
+			InfrastructureRef: capiv1.ContractVersionedObjectReference{
+				Kind:     "GenericInfrastructureMachine",
+				APIGroup: "infrastructure.cluster.x-k8s.io",
+				Name:     generateName(t, "infrastructure"),
 			},
 		},
 	}
