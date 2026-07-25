@@ -13,6 +13,7 @@ import (
 	runtime "k8s.io/apimachinery/pkg/runtime"
 	"k8s.io/apimachinery/pkg/runtime/schema"
 	"k8s.io/apimachinery/pkg/util/validation/field"
+	capiv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
 	"sigs.k8s.io/controller-runtime/pkg/webhook/admission"
@@ -42,7 +43,13 @@ func (r *TalosConfig) ValidateUpdate(ctx context.Context, oldObj runtime.Object,
 	r = newObj.(*TalosConfig)
 
 	if !cmp.Equal(r.Spec, old.Spec) {
-		return nil, apierrors.NewBadRequest("TalosConfig.Spec is immutable")
+		// Cluster API rewrites the bootstrap config spec on the existing object when
+		// performing in-place updates (feature gate InPlaceUpdates, CAPI >= v1.12) and
+		// marks the object with the update-in-progress annotation before doing so.
+		// Allow spec changes for exactly that flow; specs stay immutable otherwise.
+		if _, inPlaceUpdate := r.Annotations[capiv1.UpdateInProgressAnnotation]; !inPlaceUpdate {
+			return nil, apierrors.NewBadRequest("TalosConfig.Spec is immutable")
+		}
 	}
 
 	return nil, r.validate()
