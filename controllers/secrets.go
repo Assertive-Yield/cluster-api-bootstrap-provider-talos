@@ -203,6 +203,22 @@ func (r *TalosConfigReconciler) writeBootstrapData(ctx context.Context, scope *T
 	return dataSecretName, err
 }
 
+// updateBootstrapData rewrites the machine's bootstrap data secret after an
+// in-place apply, so a reprovision of the same Machine boots with the
+// configuration that is actually applied to the node.
+func (r *TalosConfigReconciler) updateBootstrapData(ctx context.Context, scope *TalosConfigScope, data []byte) error {
+	dataSecretName := scope.ConfigOwner.GetName() + "-bootstrap-data"
+
+	secret, err := r.fetchSecret(ctx, scope.Config, dataSecretName)
+	if err != nil {
+		return fmt.Errorf("failed to fetch bootstrap data secret %s: %w", dataSecretName, err)
+	}
+
+	secret.Data["value"] = data
+
+	return r.Client.Update(ctx, secret)
+}
+
 // reconcileClientConfig creates/updates a TalosConfig for the cluster.
 func (r *TalosConfigReconciler) reconcileClientConfig(ctx context.Context, log logr.Logger, scope *TalosConfigScope) error {
 	if !(scope.Config.Spec.GenerateType == talosmachine.TypeControlPlane.String() || scope.Config.Spec.GenerateType == talosmachine.TypeInit.String()) {

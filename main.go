@@ -20,6 +20,9 @@ import (
 	"k8s.io/klog/v2"
 	capiv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 	clusterv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	runtimehooksv1 "sigs.k8s.io/cluster-api/api/runtime/hooks/v1alpha1"
+	runtimecatalog "sigs.k8s.io/cluster-api/exp/runtime/catalog"
+	runtimeserver "sigs.k8s.io/cluster-api/exp/runtime/server"
 	"sigs.k8s.io/cluster-api/feature"
 	"sigs.k8s.io/cluster-api/util/flags"
 	ctrl "sigs.k8s.io/controller-runtime"
@@ -42,6 +45,8 @@ var (
 	webhookPort          int
 	watchFilterValue     string
 	webhookCertDir       string
+	enableInPlaceUpdates bool
+	inPlaceUpdatesPort   int
 	managerOptions       = flags.ManagerOptions{}
 	logOptions           = logs.NewOptions()
 )
@@ -63,6 +68,12 @@ func InitFlags(fs *pflag.FlagSet) {
 
 	fs.StringVar(&healthAddr, "health-addr", ":9440",
 		"The address the health endpoint binds to.")
+
+	fs.BoolVar(&enableInPlaceUpdates, "enable-in-place-updates", false,
+		"Serve the CAPI in-place update runtime extension (CanUpdateMachineSet/UpdateMachine) for TalosConfig-bootstrapped machines. Requires the InPlaceUpdates feature gate on CAPI core.")
+
+	fs.IntVar(&inPlaceUpdatesPort, "in-place-updates-port", 9445,
+		"Port for the in-place update runtime extension server. Serves with the webhook certificates.")
 
 	flags.AddManagerOptions(fs, &managerOptions)
 
@@ -140,6 +151,10 @@ func main() {
 	setupWebhooks(mgr)
 	setupChecks(mgr)
 
+	if enableInPlaceUpdates {
+		setupInPlaceUpdateExtension(mgr)
+	}
+
 	// +kubebuilder:scaffold:builder
 
 	setupLog.Info("starting manager")
@@ -168,6 +183,60 @@ func setupWebhooks(mgr manager.Manager) {
 	}
 	if err := (&bootstrapv1alpha3.TalosConfig{}).SetupWebhookWithManager(mgr); err != nil {
 		setupLog.Error(err, "unable to create webhook", "webhook", "TalosConfig")
+		os.Exit(1)
+	}
+}
+
+// setupInPlaceUpdateExtension serves the CAPI runtime SDK hooks for in-place
+// updates. CanUpdateMachine (KCP-only) is intentionally not registered: no
+// Talos cluster uses KCP, and not claiming it keeps the safe rolling-update
+// fallback.
+func setupInPlaceUpdateExtension(mgr manager.Manager) {
+	catalog := runtimecatalog.New()
+	if err := runtimehooksv1.AddToCatalog(catalog); err != nil {
+		setupLog.Error(err, "unable to add runtime hooks to catalog")
+		os.Exit(1)
+	}
+
+	extensionServer, err := runtimeserver.New(runtimeserver.Options{
+		Catalog: catalog,
+		Port:    inPlaceUpdatesPort,
+		CertDir: webhookCertDir,
+	})
+	if err != nil {
+		setupLog.Error(err, "unable to create in-place update extension server")
+		os.Exit(1)
+	}
+
+	handler := controllers.NewInPlaceUpdateHandler(mgr.GetClient(), ctrl.Log.WithName("in-place-update"))
+
+	timeout := int32(30)
+	failurePolicy := runtimehooksv1.FailurePolicyFail
+
+	for _, h := range []runtimeserver.ExtensionHandler{
+		{
+			Hook:           runtimehooksv1.CanUpdateMachineSet,
+			Name:           "talos-can-update-machine-set",
+			HandlerFunc:    handler.CanUpdateMachineSet,
+			TimeoutSeconds: &timeout,
+			FailurePolicy:  &failurePolicy,
+		},
+		{
+			Hook:           runtimehooksv1.UpdateMachine,
+			Name:           "talos-update-machine",
+			HandlerFunc:    handler.UpdateMachine,
+			TimeoutSeconds: &timeout,
+			FailurePolicy:  &failurePolicy,
+		},
+	} {
+		if err := extensionServer.AddExtensionHandler(h); err != nil {
+			setupLog.Error(err, "unable to register extension handler", "handler", h.Name)
+			os.Exit(1)
+		}
+	}
+
+	if err := mgr.Add(extensionServer); err != nil {
+		setupLog.Error(err, "unable to add extension server to manager")
 		os.Exit(1)
 	}
 }

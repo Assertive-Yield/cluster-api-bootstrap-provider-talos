@@ -274,6 +274,29 @@ func (r *TalosConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 }
 
 func (r *TalosConfigReconciler) reconcileGenerate(ctx context.Context, tcScope *TalosConfigScope) error {
+	retData, err := r.renderBootstrapData(ctx, tcScope)
+	if err != nil {
+		return err
+	}
+
+	var dataSecretName string
+
+	dataSecretName, err = r.writeBootstrapData(ctx, tcScope, []byte(retData.BootstrapData))
+	if err != nil {
+		return err
+	}
+
+	tcScope.Config.Status.DataSecretName = &dataSecretName
+	tcScope.Config.Status.TalosConfig = retData.TalosConfig //nolint:staticcheck // deprecated, for backwards compatibility only
+
+	return nil
+}
+
+// renderBootstrapData produces the final machine configuration for the scope's
+// owner: generated (or user-supplied) base config with JSON6902 and strategic
+// merge patches applied. Shared by the bootstrap path (reconcileGenerate) and
+// the in-place update path (UpdateMachine hook).
+func (r *TalosConfigReconciler) renderBootstrapData(ctx context.Context, tcScope *TalosConfigScope) (*TalosConfigBundle, error) {
 	var (
 		retData *TalosConfigBundle
 		err     error
@@ -289,23 +312,23 @@ func (r *TalosConfigReconciler) reconcileGenerate(ctx context.Context, tcScope *
 	// Slurp and use user-supplied configs
 	case config.Spec.GenerateType == "none":
 		if config.Spec.Data == "" {
-			return errors.New("failed to specify config data with none generate type")
+			return nil, errors.New("failed to specify config data with none generate type")
 		}
 
 		retData, err = r.userConfigs(ctx, tcScope)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 	// Generate configs on the fly
 	case machineType != machine.TypeUnknown:
 		retData, multiConfigPatches, err = r.genConfigs(ctx, tcScope)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 	default:
-		return fmt.Errorf("unknown generate type specified: %q", config.Spec.GenerateType)
+		return nil, fmt.Errorf("unknown generate type specified: %q", config.Spec.GenerateType)
 	}
 
 	// Handle JSON6902 patches to the machine config if they were specified
@@ -313,17 +336,17 @@ func (r *TalosConfigReconciler) reconcileGenerate(ctx context.Context, tcScope *
 	if len(config.Spec.ConfigPatches) > 0 {
 		marshalledPatches, err := json.Marshal(config.Spec.ConfigPatches)
 		if err != nil {
-			return fmt.Errorf("failure marshalling config patches: %s", err)
+			return nil, fmt.Errorf("failure marshalling config patches: %s", err)
 		}
 
 		patch, err := jsonpatch.DecodePatch(marshalledPatches)
 		if err != nil {
-			return fmt.Errorf("failure decoding config patches from talosconfig to rfc6902 patch: %s", err)
+			return nil, fmt.Errorf("failure decoding config patches from talosconfig to rfc6902 patch: %s", err)
 		}
 
 		patchedBytes, err := configpatcher.JSON6902([]byte(retData.BootstrapData), patch)
 		if err != nil {
-			return err
+			return nil, err
 		}
 
 		retData.BootstrapData = string(patchedBytes)
@@ -336,7 +359,7 @@ func (r *TalosConfigReconciler) reconcileGenerate(ctx context.Context, tcScope *
 		for _, strategicPatch := range strategicPatches {
 			patch, err := configpatcher.LoadPatch([]byte(strategicPatch))
 			if err != nil {
-				return fmt.Errorf("failure loading StrategicPatch: %w", err)
+				return nil, fmt.Errorf("failure loading StrategicPatch: %w", err)
 			}
 
 			patches = append(patches, patch)
@@ -344,17 +367,17 @@ func (r *TalosConfigReconciler) reconcileGenerate(ctx context.Context, tcScope *
 
 		out, err := configpatcher.Apply(configpatcher.WithBytes([]byte(retData.BootstrapData)), patches)
 		if err != nil {
-			return fmt.Errorf("failure applying StrategicPatches: %w", err)
+			return nil, fmt.Errorf("failure applying StrategicPatches: %w", err)
 		}
 
 		outCfg, err := out.Config()
 		if err != nil {
-			return fmt.Errorf("failure converting result to bytes: %w", err)
+			return nil, fmt.Errorf("failure converting result to bytes: %w", err)
 		}
 
 		retData.BootstrapData, err = outCfg.EncodeString(encoder.WithComments(encoder.CommentsDisabled))
 		if err != nil {
-			return fmt.Errorf("failure converting config to string: %w", err)
+			return nil, fmt.Errorf("failure converting config to string: %w", err)
 		}
 	}
 
@@ -363,7 +386,7 @@ func (r *TalosConfigReconciler) reconcileGenerate(ctx context.Context, tcScope *
 	if tcScope.ConfigOwner.IsMachinePool() {
 		mp := &capiv1.MachinePool{}
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(tcScope.ConfigOwner.Object, mp); err != nil {
-			return err
+			return nil, err
 		}
 
 		if mp.Spec.Template.Spec.InfrastructureRef.Kind == "PacketMachinePool" {
@@ -372,7 +395,7 @@ func (r *TalosConfigReconciler) reconcileGenerate(ctx context.Context, tcScope *
 	} else {
 		machine := &capiv1.Machine{}
 		if err := runtime.DefaultUnstructuredConverter.FromUnstructured(tcScope.ConfigOwner.Object, machine); err != nil {
-			return err
+			return nil, err
 		}
 
 		if machine.Spec.InfrastructureRef.Kind == "PacketMachine" {
@@ -380,17 +403,7 @@ func (r *TalosConfigReconciler) reconcileGenerate(ctx context.Context, tcScope *
 		}
 	}
 
-	var dataSecretName string
-
-	dataSecretName, err = r.writeBootstrapData(ctx, tcScope, []byte(retData.BootstrapData))
-	if err != nil {
-		return err
-	}
-
-	config.Status.DataSecretName = &dataSecretName
-	config.Status.TalosConfig = retData.TalosConfig //nolint:staticcheck // deprecated, for backwards compatibility only
-
-	return nil
+	return retData, nil
 }
 
 func (r *TalosConfigReconciler) reconcileDelete(config *bootstrapv1alpha3.TalosConfig) (ctrl.Result, error) {
