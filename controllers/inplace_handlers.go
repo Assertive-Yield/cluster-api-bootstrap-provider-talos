@@ -34,10 +34,12 @@ const InPlaceUpdatesAnnotation = "bootstrap.talos.dev/in-place-updates"
 // Claim surface:
 //   - Full TalosConfigTemplate.spec.template.spec content changes → in-place
 //     (UpdateMachine re-renders and applies the complete machine config).
-//   - Template generation/revision change (name segment -v{revision}-) →
+//   - MachineSet.spec.template.spec.version (Kubernetes version) → in-place
+//     (re-render embeds the new version into machine config; Talos applies it).
+//   - Template generation change (name …-v{generation}[ -{hash}]) →
 //     force rolling recreate.
-//   - InfrastructureMachineTemplate / MachineSet non-bootstrap diffs → never
-//     claimed → rolling recreate.
+//   - InfrastructureMachineTemplate / other MachineSet diffs → never claimed
+//     → rolling recreate.
 //
 // CanUpdateMachine (KubeadmControlPlane-only) is intentionally not served;
 // Talos control-plane in-place is handled by the CACPPT fork, which updates
@@ -64,9 +66,11 @@ func NewInPlaceUpdateHandler(c client.Client, log logr.Logger) *InPlaceUpdateHan
 	}
 }
 
-// CanUpdateMachineSet claims BootstrapConfigTemplate content diffs this
-// extension can reconcile in place. It never patches the MachineSet (except
-// the generation force-roll sentinel) or the InfrastructureMachineTemplate.
+// CanUpdateMachineSet claims BootstrapConfigTemplate content diffs and
+// Kubernetes version changes this extension can reconcile in place. It never
+// claims the InfrastructureMachineTemplate. A pool generation bump (template
+// name …-v{N}) deliberately leaves a residual MachineSet mismatch so CAPI
+// falls back to rolling recreate.
 func (h *InPlaceUpdateHandler) CanUpdateMachineSet(ctx context.Context, req *runtimehooksv1.CanUpdateMachineSetRequest, resp *runtimehooksv1.CanUpdateMachineSetResponse) {
 	log := h.log.WithValues("hook", "CanUpdateMachineSet", "machineset", req.Current.MachineSet.Name)
 
@@ -111,7 +115,7 @@ func (h *InPlaceUpdateHandler) CanUpdateMachineSet(ctx context.Context, req *run
 		return
 	}
 
-	patch, ok, err := claimBootstrapTemplatePatch(req.Current.BootstrapConfigTemplate, req.Desired.BootstrapConfigTemplate)
+	contentPatch, contentOK, err := claimBootstrapTemplatePatch(req.Current.BootstrapConfigTemplate, req.Desired.BootstrapConfigTemplate)
 	if err != nil {
 		resp.Status = runtimehooksv1.ResponseStatusFailure
 		resp.Message = err.Error()
@@ -119,19 +123,49 @@ func (h *InPlaceUpdateHandler) CanUpdateMachineSet(ctx context.Context, req *run
 		return
 	}
 
-	if !ok {
-		resp.Message = "no bootstrap template content diff (infra/MachineSet changes fall through to rolling update)"
+	versionPatch, versionOK, err := claimKubernetesVersionPatch(req.Current.MachineSet, req.Desired.MachineSet)
+	if err != nil {
+		resp.Status = runtimehooksv1.ResponseStatusFailure
+		resp.Message = err.Error()
 
 		return
 	}
 
-	resp.BootstrapConfigTemplatePatch = runtimehooksv1.Patch{
-		PatchType: runtimehooksv1.JSONMergePatchType,
-		Patch:     patch,
-	}
-	resp.Message = "TalosConfigTemplate content change can be applied in-place"
+	if !contentOK && !versionOK {
+		resp.Message = "no bootstrap template or kubernetes version diff (infra/other MachineSet changes fall through to rolling update)"
 
-	log.Info("claimed TalosConfigTemplate content change for in-place update")
+		return
+	}
+
+	if contentOK {
+		resp.BootstrapConfigTemplatePatch = runtimehooksv1.Patch{
+			PatchType: runtimehooksv1.JSONMergePatchType,
+			Patch:     contentPatch,
+		}
+	}
+
+	if versionOK {
+		resp.MachineSetPatch = runtimehooksv1.Patch{
+			PatchType: runtimehooksv1.JSONMergePatchType,
+			Patch:     versionPatch,
+		}
+	}
+
+	switch {
+	case contentOK && versionOK:
+		resp.Message = "TalosConfigTemplate content and Kubernetes version can be applied in-place"
+	case versionOK:
+		resp.Message = "Kubernetes version change can be applied in-place via Talos machine config"
+	default:
+		resp.Message = "TalosConfigTemplate content change can be applied in-place"
+	}
+
+	log.Info("claimed in-place update",
+		"bootstrapContent", contentOK,
+		"kubernetesVersion", versionOK,
+		"fromVersion", req.Current.MachineSet.Spec.Template.Spec.Version,
+		"toVersion", req.Desired.MachineSet.Spec.Template.Spec.Version,
+	)
 }
 
 // UpdateMachine re-renders the machine's full configuration from the desired

@@ -12,28 +12,34 @@ import (
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
+	capiv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 )
 
-// templateRevisionRE extracts the revision segment from content-addressed
-// template names of the form:
+// templateRevisionWithHashRE extracts the generation from content-addressed
+// infra-style names: {cluster}-{pool}-v{generation}-{hash8}.
+// templateRevisionPlainRE matches the stable bootstrap form:
+// {cluster}-{pool}-v{generation} (mutable TalosConfigTemplate names).
 //
-//	{cluster}-{pool}-v{revision}-{hash8}
-//
-// The revision is what pool.generation / pool.revision write into the name.
-// A revision change means the operator wants a rolling recreate; a hash-only
-// change (config content) is claimed for in-place update.
-var templateRevisionRE = regexp.MustCompile(`-v([^-]+)-[0-9a-f]{8}$`)
+// A generation change means the operator wants a rolling recreate; a hash-only
+// or content-only change is claimed for in-place update.
+var (
+	templateRevisionWithHashRE = regexp.MustCompile(`-v([^-]+)-[0-9a-f]{8}$`)
+	templateRevisionPlainRE    = regexp.MustCompile(`-v([^-]+)$`)
+)
 
 // templateRevision returns the generation/revision embedded in a template
 // name, or "" if the name does not follow the convention (then generation
 // gating is skipped and only content comparison applies).
 func templateRevision(name string) string {
-	m := templateRevisionRE.FindStringSubmatch(name)
-	if len(m) != 2 {
-		return ""
+	if m := templateRevisionWithHashRE.FindStringSubmatch(name); len(m) == 2 {
+		return m[1]
 	}
 
-	return m[1]
+	if m := templateRevisionPlainRE.FindStringSubmatch(name); len(m) == 2 {
+		return m[1]
+	}
+
+	return ""
 }
 
 // generationsDiffer reports whether current and desired bootstrap template
@@ -93,6 +99,37 @@ func claimBootstrapTemplatePatch(current, desired runtime.RawExtension) ([]byte,
 		"spec": map[string]any{
 			"template": map[string]any{
 				"spec": desiredSpec,
+			},
+		},
+	})
+	if err != nil {
+		return nil, false, err
+	}
+
+	return patch, true, nil
+}
+
+// claimKubernetesVersionPatch claims a MachineSet template Kubernetes version
+// change for in-place update. CABPT re-renders machine config from
+// Machine.Spec.Version (kubelet / control-plane component images) and applies
+// it over the Talos API — no Machine recreate.
+//
+// Returns ok=false when current and desired versions are equal (including both
+// empty).
+func claimKubernetesVersionPatch(current, desired capiv1.MachineSet) ([]byte, bool, error) {
+	cur := current.Spec.Template.Spec.Version
+	des := desired.Spec.Template.Spec.Version
+
+	if cur == des {
+		return nil, false, nil
+	}
+
+	patch, err := json.Marshal(map[string]any{
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					"version": des,
+				},
 			},
 		},
 	})

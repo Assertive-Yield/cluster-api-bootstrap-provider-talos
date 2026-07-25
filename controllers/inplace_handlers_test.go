@@ -217,4 +217,35 @@ func TestCanUpdateMachineSetContentAndGeneration(t *testing.T) {
 	assert.False(t, resp.BootstrapConfigTemplatePatch.IsDefined())
 	assert.True(t, resp.MachineSetPatch.IsDefined(), "generation change must force residual MS mismatch")
 	assert.Contains(t, resp.Message, "generation")
+
+	// kubernetes version only (same bootstrap content + generation) → claim MS version
+	req.Current = runtimehooksv1.CanUpdateMachineSetRequestObjects{
+		MachineSet: capiv1.MachineSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "ms", Namespace: "default"},
+			Spec: capiv1.MachineSetSpec{
+				Template: capiv1.MachineTemplateSpec{
+					Spec: capiv1.MachineSpec{Version: "v1.35.0"},
+				},
+			},
+		},
+		BootstrapConfigTemplate: templateRawNamed(t, "c-p-v1", base),
+	}
+	req.Desired = runtimehooksv1.CanUpdateMachineSetRequestObjects{
+		MachineSet: capiv1.MachineSet{
+			ObjectMeta: metav1.ObjectMeta{Name: "ms", Namespace: "default"},
+			Spec: capiv1.MachineSetSpec{
+				Template: capiv1.MachineTemplateSpec{
+					Spec: capiv1.MachineSpec{Version: "v1.35.1"},
+				},
+			},
+		},
+		BootstrapConfigTemplate: templateRawNamed(t, "c-p-v1", base),
+	}
+
+	resp = &runtimehooksv1.CanUpdateMachineSetResponse{}
+	h.CanUpdateMachineSet(t.Context(), req, resp)
+	assert.Equal(t, runtimehooksv1.ResponseStatusSuccess, resp.Status)
+	assert.False(t, resp.BootstrapConfigTemplatePatch.IsDefined(), "bootstrap content identical")
+	assert.True(t, resp.MachineSetPatch.IsDefined(), "kubernetes version must be claimed")
+	assert.Contains(t, resp.Message, "Kubernetes version")
 }

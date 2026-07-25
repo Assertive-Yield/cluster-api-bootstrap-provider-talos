@@ -11,6 +11,7 @@ import (
 	"github.com/stretchr/testify/assert"
 	"github.com/stretchr/testify/require"
 	"k8s.io/apimachinery/pkg/runtime"
+	capiv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
 )
 
 func templateRawNamed(t *testing.T, name string, spec map[string]any) runtime.RawExtension {
@@ -43,6 +44,8 @@ func TestTemplateRevision(t *testing.T) {
 	assert.Equal(t, "1", templateRevision("htz-ops-ml-runners-v1-a1b2c3d4"))
 	assert.Equal(t, "2", templateRevision("htz-ops-ml-runners-v2-deadbeef"))
 	assert.Equal(t, "1a", templateRevision("cluster-pool-v1a-01234567"))
+	assert.Equal(t, "1", templateRevision("htz-ops-ml-runners-v1"), "stable bootstrap name")
+	assert.Equal(t, "2", templateRevision("cluster-pool-v2"))
 	assert.Equal(t, "", templateRevision("no-revision-here"))
 	assert.Equal(t, "", templateRevision("almost-v1-nothex12"))
 }
@@ -57,9 +60,48 @@ func TestGenerationsDiffer(t *testing.T) {
 	assert.True(t, generationsDiffer(
 		"c-p-v1-aaaaaaaa",
 		"c-p-v2-aaaaaaaa",
-	), "generation bump")
+	), "generation bump with hash")
+	assert.True(t, generationsDiffer(
+		"c-p-v1",
+		"c-p-v2",
+	), "generation bump stable names")
+	assert.False(t, generationsDiffer(
+		"c-p-v1",
+		"c-p-v1",
+	), "same stable generation")
 	assert.False(t, generationsDiffer("plain", "also-plain"), "unparseable names")
 	assert.False(t, generationsDiffer("c-p-v1-aaaaaaaa", "plain"), "one unparseable")
+}
+
+func TestClaimKubernetesVersionPatch(t *testing.T) {
+	t.Parallel()
+
+	cur := capiv1.MachineSet{
+		Spec: capiv1.MachineSetSpec{
+			Template: capiv1.MachineTemplateSpec{
+				Spec: capiv1.MachineSpec{Version: "v1.35.0"},
+			},
+		},
+	}
+	des := capiv1.MachineSet{
+		Spec: capiv1.MachineSetSpec{
+			Template: capiv1.MachineTemplateSpec{
+				Spec: capiv1.MachineSpec{Version: "v1.35.1"},
+			},
+		},
+	}
+
+	patch, ok, err := claimKubernetesVersionPatch(cur, des)
+	require.NoError(t, err)
+	assert.True(t, ok)
+
+	var decoded map[string]any
+	require.NoError(t, json.Unmarshal(patch, &decoded))
+	assert.Equal(t, "v1.35.1", decoded["spec"].(map[string]any)["template"].(map[string]any)["spec"].(map[string]any)["version"])
+
+	_, ok, err = claimKubernetesVersionPatch(des, des)
+	require.NoError(t, err)
+	assert.False(t, ok, "identical versions claim nothing")
 }
 
 func TestClaimBootstrapTemplatePatch(t *testing.T) {
