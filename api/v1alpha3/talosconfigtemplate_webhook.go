@@ -7,8 +7,6 @@ package v1alpha3
 import (
 	"context"
 
-	"github.com/google/go-cmp/cmp"
-	apierrors "k8s.io/apimachinery/pkg/api/errors"
 	runtime "k8s.io/apimachinery/pkg/runtime"
 	ctrl "sigs.k8s.io/controller-runtime"
 	"sigs.k8s.io/controller-runtime/pkg/webhook"
@@ -31,15 +29,11 @@ func (r *TalosConfigTemplate) ValidateCreate(ctx context.Context, obj runtime.Ob
 	return nil, nil
 }
 
-// ValidateUpdate implements webhook.Validator so a webhook will be registered for the type
+// ValidateUpdate allows Spec changes: TalosConfigTemplate is a day-2 desired-state
+// object. Spec mutations are applied to live nodes by the template controller
+// (propagate into per-Machine TalosConfigs + Talos apply). TalosConfig itself
+// remains immutable except via the controlled UpdateInProgress path.
 func (r *TalosConfigTemplate) ValidateUpdate(ctx context.Context, oldObj runtime.Object, newObj runtime.Object) (admission.Warnings, error) {
-	old := oldObj.(*TalosConfigTemplate)
-	r = newObj.(*TalosConfigTemplate)
-
-	if !cmp.Equal(r.Spec, old.Spec) {
-		return nil, apierrors.NewBadRequest("TalosConfigTemplate.Spec is immutable")
-	}
-
 	return nil, nil
 }
 

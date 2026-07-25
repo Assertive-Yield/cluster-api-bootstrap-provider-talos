@@ -174,7 +174,7 @@ func TestUpdateMachineFailureExhaustsAttempts(t *testing.T) {
 	assert.Nil(t, h.state.get(key))
 }
 
-func TestCanUpdateMachineSetGating(t *testing.T) {
+func TestCanUpdateMachineSetContentAndGeneration(t *testing.T) {
 	t.Parallel()
 
 	h := newTestHandler(t, &fakeApplier{})
@@ -188,33 +188,33 @@ func TestCanUpdateMachineSetGating(t *testing.T) {
 		"strategicPatches": []any{"b"},
 	}
 
+	// content change, same generation → claim full bootstrap template
 	req := &runtimehooksv1.CanUpdateMachineSetRequest{
 		Current: runtimehooksv1.CanUpdateMachineSetRequestObjects{
 			MachineSet:              capiv1.MachineSet{ObjectMeta: metav1.ObjectMeta{Name: "ms", Namespace: "default"}},
-			BootstrapConfigTemplate: templateRaw(t, base),
+			BootstrapConfigTemplate: templateRawNamed(t, "c-p-v1-aaaaaaaa", base),
 		},
 		Desired: runtimehooksv1.CanUpdateMachineSetRequestObjects{
 			MachineSet:              capiv1.MachineSet{ObjectMeta: metav1.ObjectMeta{Name: "ms", Namespace: "default"}},
-			BootstrapConfigTemplate: templateRaw(t, desired),
+			BootstrapConfigTemplate: templateRawNamed(t, "c-p-v1-bbbbbbbb", desired),
 		},
 	}
 
-	// without the opt-in annotation nothing is claimed
 	resp := &runtimehooksv1.CanUpdateMachineSetResponse{}
 	h.CanUpdateMachineSet(t.Context(), req, resp)
 	assert.Equal(t, runtimehooksv1.ResponseStatusSuccess, resp.Status)
-	assert.False(t, resp.BootstrapConfigTemplatePatch.IsDefined())
+	assert.True(t, resp.BootstrapConfigTemplatePatch.IsDefined())
+	assert.False(t, resp.MachineSetPatch.IsDefined())
+	assert.False(t, resp.InfrastructureMachineTemplatePatch.IsDefined())
 
-	// with the annotation the strategicPatches diff is claimed
-	req.Current.MachineSet.Annotations = map[string]string{InPlaceUpdatesAnnotation: "enabled"}
+	// generation bump → force-roll MachineSet sentinel, no bootstrap claim
+	req.Current.BootstrapConfigTemplate = templateRawNamed(t, "c-p-v1-aaaaaaaa", base)
+	req.Desired.BootstrapConfigTemplate = templateRawNamed(t, "c-p-v2-aaaaaaaa", base)
 
 	resp = &runtimehooksv1.CanUpdateMachineSetResponse{}
 	h.CanUpdateMachineSet(t.Context(), req, resp)
 	assert.Equal(t, runtimehooksv1.ResponseStatusSuccess, resp.Status)
-	assert.True(t, resp.BootstrapConfigTemplatePatch.IsDefined())
-	assert.Equal(t, runtimehooksv1.JSONMergePatchType, resp.BootstrapConfigTemplatePatch.PatchType)
-
-	// MachineSet / infra template patches are never emitted
-	assert.False(t, resp.MachineSetPatch.IsDefined())
-	assert.False(t, resp.InfrastructureMachineTemplatePatch.IsDefined())
+	assert.False(t, resp.BootstrapConfigTemplatePatch.IsDefined())
+	assert.True(t, resp.MachineSetPatch.IsDefined(), "generation change must force residual MS mismatch")
+	assert.Contains(t, resp.Message, "generation")
 }

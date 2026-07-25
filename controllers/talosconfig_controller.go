@@ -226,9 +226,28 @@ func (r *TalosConfigReconciler) Reconcile(ctx context.Context, req ctrl.Request)
 		Cluster:     cluster,
 	}
 
-	// bail super early if it's already ready
+	// Already-ready configs are normally ignored. Exception: CACPPT (and any
+	// other controller) can request an in-place re-apply by setting the CAPI
+	// UpdateInProgress annotation after rewriting Spec — the webhook allows
+	// that mutation, and we re-render + apply over the Talos API here.
 	if config.Status.Ready {
-		log.Info("ignoring an already ready config")
+		if _, inPlace := config.Annotations[capiv1.UpdateInProgressAnnotation]; inPlace {
+			log.Info("in-place update requested on ready TalosConfig")
+
+			if err := r.applyInPlaceFromOwner(ctx, tcScope, owner); err != nil {
+				log.Error(err, "in-place apply failed")
+
+				return ctrl.Result{RequeueAfter: 30 * time.Second}, err
+			}
+
+			delete(config.Annotations, capiv1.UpdateInProgressAnnotation)
+			log.Info("in-place apply completed, cleared UpdateInProgress annotation")
+
+			// fall through to client-config reconcile below
+		} else {
+			log.Info("ignoring an already ready config")
+		}
+
 		conditions.MarkTrue(config, bootstrapv1alpha3.DataSecretAvailableCondition)
 
 		// reconcile cluster-wide talosconfig

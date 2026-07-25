@@ -20,6 +20,7 @@ import (
 	k8serrors "k8s.io/apimachinery/pkg/api/errors"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
 	capiv1 "sigs.k8s.io/cluster-api/api/core/v1beta2"
+	bsutil "sigs.k8s.io/cluster-api/bootstrap/util"
 	"sigs.k8s.io/cluster-api/util/collections"
 	"sigs.k8s.io/controller-runtime/pkg/client"
 
@@ -217,6 +218,43 @@ func (r *TalosConfigReconciler) updateBootstrapData(ctx context.Context, scope *
 	secret.Data["value"] = data
 
 	return r.Client.Update(ctx, secret)
+}
+
+// applyInPlace re-renders the machine configuration from the scope and applies
+// it to the live node via the Talos API, then rewrites the bootstrap data
+// secret. Shared by the UpdateMachine runtime hook and the TalosConfig
+// controller's UpdateInProgress path (control-plane in-place via CACPPT).
+func (r *TalosConfigReconciler) applyInPlace(ctx context.Context, scope *TalosConfigScope, machine *capiv1.Machine) error {
+	rendered, err := r.renderBootstrapData(ctx, scope)
+	if err != nil {
+		return fmt.Errorf("render: %w", err)
+	}
+
+	applier := &talosAPIApplier{client: r.Client}
+	if err := applier.Apply(ctx, scope.Cluster, machine, []byte(rendered.BootstrapData)); err != nil {
+		return fmt.Errorf("apply: %w", err)
+	}
+
+	if err := r.updateBootstrapData(ctx, scope, []byte(rendered.BootstrapData)); err != nil {
+		return fmt.Errorf("bootstrap data secret: %w", err)
+	}
+
+	return nil
+}
+
+// applyInPlaceFromOwner resolves the owning Machine from the bootstrap config
+// owner and runs applyInPlace.
+func (r *TalosConfigReconciler) applyInPlaceFromOwner(ctx context.Context, scope *TalosConfigScope, owner *bsutil.ConfigOwner) error {
+	if owner == nil || owner.GetKind() != "Machine" {
+		return fmt.Errorf("in-place apply requires a Machine config owner, got %v", owner)
+	}
+
+	machine := &capiv1.Machine{}
+	if err := r.Client.Get(ctx, client.ObjectKey{Namespace: owner.GetNamespace(), Name: owner.GetName()}, machine); err != nil {
+		return fmt.Errorf("failed to get owner machine %s/%s: %w", owner.GetNamespace(), owner.GetName(), err)
+	}
+
+	return r.applyInPlace(ctx, scope, machine)
 }
 
 // reconcileClientConfig creates/updates a TalosConfig for the cluster.

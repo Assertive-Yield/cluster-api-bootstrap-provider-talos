@@ -21,17 +21,27 @@ import (
 	bootstrapv1alpha3 "github.com/siderolabs/cluster-api-bootstrap-provider-talos/api/v1alpha3"
 )
 
-// InPlaceUpdatesAnnotation opts a MachineDeployment (propagated to its
-// MachineSets) into in-place updates handled by this extension.
+// InPlaceUpdatesAnnotation is retained for backwards compatibility but is no
+// longer required: with --enable-in-place-updates, every TalosConfigTemplate
+// content change is claimed for in-place update. Rolling recreate is reserved
+// for pool generation/revision bumps (encoded in the template name) and for
+// InfrastructureMachineTemplate changes (never claimed here).
 const InPlaceUpdatesAnnotation = "bootstrap.talos.dev/in-place-updates"
 
 // InPlaceUpdateHandler implements the CAPI v1.12 in-place update runtime
 // hooks for TalosConfig-bootstrapped machines.
 //
-// Claim surface (milestone 1): TalosConfigTemplate spec.template.spec
-// changes limited to strategicPatches, on MachineDeployments that carry the
-// opt-in annotation. Anything else is not claimed and CAPI falls back to a
-// rolling recreate. CanUpdateMachine (KCP-only) is intentionally not served.
+// Claim surface:
+//   - Full TalosConfigTemplate.spec.template.spec content changes → in-place
+//     (UpdateMachine re-renders and applies the complete machine config).
+//   - Template generation/revision change (name segment -v{revision}-) →
+//     force rolling recreate.
+//   - InfrastructureMachineTemplate / MachineSet non-bootstrap diffs → never
+//     claimed → rolling recreate.
+//
+// CanUpdateMachine (KubeadmControlPlane-only) is intentionally not served;
+// Talos control-plane in-place is handled by the CACPPT fork, which updates
+// TalosConfig objects and relies on the controller apply path below.
 type InPlaceUpdateHandler struct {
 	client     client.Client
 	reconciler *TalosConfigReconciler
@@ -54,17 +64,49 @@ func NewInPlaceUpdateHandler(c client.Client, log logr.Logger) *InPlaceUpdateHan
 	}
 }
 
-// CanUpdateMachineSet claims BootstrapConfigTemplate diffs this extension can
-// reconcile in place. It never patches the MachineSet or the
-// InfrastructureMachineTemplate: any diff there makes CAPI's coverage check
-// fail and triggers the (always safe) rolling recreate.
+// CanUpdateMachineSet claims BootstrapConfigTemplate content diffs this
+// extension can reconcile in place. It never patches the MachineSet (except
+// the generation force-roll sentinel) or the InfrastructureMachineTemplate.
 func (h *InPlaceUpdateHandler) CanUpdateMachineSet(ctx context.Context, req *runtimehooksv1.CanUpdateMachineSetRequest, resp *runtimehooksv1.CanUpdateMachineSetResponse) {
 	log := h.log.WithValues("hook", "CanUpdateMachineSet", "machineset", req.Current.MachineSet.Name)
 
 	resp.Status = runtimehooksv1.ResponseStatusSuccess
 
-	if req.Current.MachineSet.Annotations[InPlaceUpdatesAnnotation] != "enabled" {
-		resp.Message = "in-place updates not enabled for this MachineSet"
+	currentObj, err := rawToUnstructured(req.Current.BootstrapConfigTemplate)
+	if err != nil {
+		resp.Status = runtimehooksv1.ResponseStatusFailure
+		resp.Message = err.Error()
+
+		return
+	}
+
+	desiredObj, err := rawToUnstructured(req.Desired.BootstrapConfigTemplate)
+	if err != nil {
+		resp.Status = runtimehooksv1.ResponseStatusFailure
+		resp.Message = err.Error()
+
+		return
+	}
+
+	if currentObj.GetKind() == "TalosConfigTemplate" && desiredObj.GetKind() == "TalosConfigTemplate" &&
+		generationsDiffer(currentObj.GetName(), desiredObj.GetName()) {
+		// Force CAPI's coverage check to fail → rolling recreate.
+		patch, err := forceRollMachineSetPatch()
+		if err != nil {
+			resp.Status = runtimehooksv1.ResponseStatusFailure
+			resp.Message = err.Error()
+
+			return
+		}
+
+		resp.MachineSetPatch = runtimehooksv1.Patch{
+			PatchType: runtimehooksv1.JSONMergePatchType,
+			Patch:     patch,
+		}
+		resp.Message = "template generation/revision change requires rolling recreate"
+
+		log.Info("refusing in-place update: generation change",
+			"current", currentObj.GetName(), "desired", desiredObj.GetName())
 
 		return
 	}
@@ -78,7 +120,7 @@ func (h *InPlaceUpdateHandler) CanUpdateMachineSet(ctx context.Context, req *run
 	}
 
 	if !ok {
-		resp.Message = "changes outside strategicPatches — falling back to rolling update"
+		resp.Message = "no bootstrap template content diff (infra/MachineSet changes fall through to rolling update)"
 
 		return
 	}
@@ -87,9 +129,9 @@ func (h *InPlaceUpdateHandler) CanUpdateMachineSet(ctx context.Context, req *run
 		PatchType: runtimehooksv1.JSONMergePatchType,
 		Patch:     patch,
 	}
-	resp.Message = "strategicPatches change can be applied in-place"
+	resp.Message = "TalosConfigTemplate content change can be applied in-place"
 
-	log.Info("claimed strategicPatches change for in-place update")
+	log.Info("claimed TalosConfigTemplate content change for in-place update")
 }
 
 // UpdateMachine re-renders the machine's full configuration from the desired
@@ -167,6 +209,7 @@ func (h *InPlaceUpdateHandler) UpdateMachine(ctx context.Context, req *runtimeho
 
 // runUpdate renders and applies the configuration in the background; the
 // polling UpdateMachine calls observe the outcome through the state tracker.
+// Uses h.applier so unit tests can inject a fake without exercising Talos API.
 func (h *InPlaceUpdateHandler) runUpdate(key string, scope *TalosConfigScope, machine *capiv1.Machine) {
 	// independent context: the hook request that spawned this returns immediately
 	ctx := context.Background()
@@ -187,8 +230,6 @@ func (h *InPlaceUpdateHandler) runUpdate(key string, scope *TalosConfigScope, ma
 		return
 	}
 
-	// CABPT owns the bootstrap data secret: keep it in sync so a reprovision
-	// of this Machine boots with the configuration that is actually applied.
 	if err := h.reconciler.updateBootstrapData(ctx, scope, []byte(rendered.BootstrapData)); err != nil {
 		log.Error(err, "in-place update: failed to update bootstrap data secret")
 		h.state.setFailed(key, fmt.Sprintf("bootstrap data secret: %v", err))

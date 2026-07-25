@@ -20,6 +20,7 @@ rules:
   - bootstrap.cluster.x-k8s.io
   resources:
   - talosconfigs
+  - talosconfigtemplates
   verbs:
   - create
   - delete
@@ -43,6 +44,8 @@ rules:
   - clusters/status
   - machines
   - machines/status
+  - machinesets
+  - machinesets/status
   verbs:
   - get
   - list

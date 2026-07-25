@@ -174,6 +174,18 @@ func setupReconcilers(ctx context.Context, mgr manager.Manager) {
 		setupLog.Error(err, "unable to create controller", "controller", "TalosConfig")
 		os.Exit(1)
 	}
+
+	// Mutable TalosConfigTemplate → propagate Spec into machine TalosConfigs
+	// (day-2 config without rolling Machines).
+	if err := (&controllers.TalosConfigTemplateReconciler{
+		Client:           mgr.GetClient(),
+		Log:              ctrl.Log.WithName("controllers").WithName("TalosConfigTemplate"),
+		Scheme:           mgr.GetScheme(),
+		WatchFilterValue: watchFilterValue,
+	}).SetupWithManager(ctx, mgr, controller.Options{MaxConcurrentReconciles: 5}); err != nil {
+		setupLog.Error(err, "unable to create controller", "controller", "TalosConfigTemplate")
+		os.Exit(1)
+	}
 }
 
 func setupWebhooks(mgr manager.Manager) {

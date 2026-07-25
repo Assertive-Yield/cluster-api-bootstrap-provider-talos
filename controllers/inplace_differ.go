@@ -8,51 +8,57 @@ import (
 	"encoding/json"
 	"fmt"
 	"reflect"
+	"regexp"
 
 	"k8s.io/apimachinery/pkg/apis/meta/v1/unstructured"
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-// strategicPatchesField is the single TalosConfig spec field the in-place
-// update path knows how to actuate (by re-rendering the full machine config
-// and applying it over the Talos API). This predicate is shared by the
-// CanUpdateMachineSet claim logic and the UpdateMachine applier so the two
-// can never drift apart: anything outside this field is never claimed and,
-// if encountered by the applier, fails loudly.
-const strategicPatchesField = "strategicPatches"
+// templateRevisionRE extracts the revision segment from content-addressed
+// template names of the form:
+//
+//	{cluster}-{pool}-v{revision}-{hash8}
+//
+// The revision is what pool.generation / pool.revision write into the name.
+// A revision change means the operator wants a rolling recreate; a hash-only
+// change (config content) is claimed for in-place update.
+var templateRevisionRE = regexp.MustCompile(`-v([^-]+)-[0-9a-f]{8}$`)
 
-// talosConfigTemplateSpecsDiffOnlyInStrategicPatches reports whether the two
-// TalosConfigTemplate objects' spec.template.spec differ exclusively in
-// strategicPatches. Returns (desiredPatches, true) when the claim can be made.
-func talosConfigTemplateSpecsDiffOnlyInStrategicPatches(current, desired map[string]any) ([]any, bool) {
-	currentSpec, currentOK := nestedMap(current, "spec", "template", "spec")
-	desiredSpec, desiredOK := nestedMap(desired, "spec", "template", "spec")
-
-	if !currentOK || !desiredOK {
-		return nil, false
+// templateRevision returns the generation/revision embedded in a template
+// name, or "" if the name does not follow the convention (then generation
+// gating is skipped and only content comparison applies).
+func templateRevision(name string) string {
+	m := templateRevisionRE.FindStringSubmatch(name)
+	if len(m) != 2 {
+		return ""
 	}
 
-	currentStripped := withoutField(currentSpec, strategicPatchesField)
-	desiredStripped := withoutField(desiredSpec, strategicPatchesField)
-
-	if !reflect.DeepEqual(currentStripped, desiredStripped) {
-		return nil, false
-	}
-
-	if reflect.DeepEqual(currentSpec[strategicPatchesField], desiredSpec[strategicPatchesField]) {
-		// no diff at all — nothing to claim
-		return nil, false
-	}
-
-	desiredPatches, _ := desiredSpec[strategicPatchesField].([]any)
-
-	return desiredPatches, true
+	return m[1]
 }
 
-// claimBootstrapTemplatePatch computes the JSON merge patch for the
-// BootstrapConfigTemplate covering exactly the strategicPatches change, or
-// returns ok=false when the diff is outside the claimable surface (CAPI then
-// falls back to a rolling update).
+// generationsDiffer reports whether current and desired bootstrap template
+// names encode different pool generations. Empty/unparseable revisions are
+// treated as equal so non-convention names still get content-based claims.
+func generationsDiffer(currentName, desiredName string) bool {
+	cur := templateRevision(currentName)
+	des := templateRevision(desiredName)
+
+	if cur == "" || des == "" {
+		return false
+	}
+
+	return cur != des
+}
+
+// claimBootstrapTemplatePatch computes a JSON merge patch that rewrites the
+// BootstrapConfigTemplate's full spec.template.spec to the desired content,
+// or returns ok=false when there is no content diff (CAPI then decides based
+// on remaining object equality — typically a no-op move or a roll driven by
+// infra template changes).
+//
+// Generation/revision gating is handled by the caller (CanUpdateMachineSet):
+// when generations differ the extension deliberately leaves a residual
+// MachineSet mismatch so CAPI falls back to rolling recreate.
 func claimBootstrapTemplatePatch(current, desired runtime.RawExtension) ([]byte, bool, error) {
 	currentObj, err := rawToUnstructured(current)
 	if err != nil {
@@ -68,17 +74,25 @@ func claimBootstrapTemplatePatch(current, desired runtime.RawExtension) ([]byte,
 		return nil, false, nil
 	}
 
-	desiredPatches, ok := talosConfigTemplateSpecsDiffOnlyInStrategicPatches(currentObj.Object, desiredObj.Object)
-	if !ok {
+	currentSpec, currentOK := nestedMap(currentObj.Object, "spec", "template", "spec")
+	desiredSpec, desiredOK := nestedMap(desiredObj.Object, "spec", "template", "spec")
+
+	if !currentOK || !desiredOK {
 		return nil, false, nil
 	}
 
+	if reflect.DeepEqual(currentSpec, desiredSpec) {
+		return nil, false, nil
+	}
+
+	// Full spec rewrite: UpdateMachine re-renders the complete machine config
+	// from the desired TalosConfig, so any TalosConfigTemplate field is safe
+	// to claim (instance-type / disk / image changes live on the infra
+	// template, which this extension never claims — those still roll).
 	patch, err := json.Marshal(map[string]any{
 		"spec": map[string]any{
 			"template": map[string]any{
-				"spec": map[string]any{
-					strategicPatchesField: desiredPatches,
-				},
+				"spec": desiredSpec,
 			},
 		},
 	})
@@ -87,6 +101,23 @@ func claimBootstrapTemplatePatch(current, desired runtime.RawExtension) ([]byte,
 	}
 
 	return patch, true, nil
+}
+
+// forceRollMachineSetPatch is applied to the *in-memory* CanUpdateMachineSet
+// request only (never written to the cluster). It introduces a residual
+// MachineSpec.version mismatch so CAPI's coverage check fails and falls back
+// to a rolling recreate when pool generation changes.
+func forceRollMachineSetPatch() ([]byte, error) {
+	return json.Marshal(map[string]any{
+		"spec": map[string]any{
+			"template": map[string]any{
+				"spec": map[string]any{
+					// Sentinel that will never equal the desired Machine version.
+					"version": "__force-generation-rollout__",
+				},
+			},
+		},
+	})
 }
 
 func rawToUnstructured(raw runtime.RawExtension) (*unstructured.Unstructured, error) {
@@ -113,18 +144,4 @@ func nestedMap(obj map[string]any, fields ...string) (map[string]any, bool) {
 	}
 
 	return m, true
-}
-
-func withoutField(m map[string]any, field string) map[string]any {
-	out := make(map[string]any, len(m))
-
-	for k, v := range m {
-		if k == field {
-			continue
-		}
-
-		out[k] = v
-	}
-
-	return out
 }

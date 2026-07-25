@@ -13,13 +13,13 @@ import (
 	"k8s.io/apimachinery/pkg/runtime"
 )
 
-func templateRaw(t *testing.T, spec map[string]any) runtime.RawExtension {
+func templateRawNamed(t *testing.T, name string, spec map[string]any) runtime.RawExtension {
 	t.Helper()
 
 	raw, err := json.Marshal(map[string]any{
 		"apiVersion": "bootstrap.cluster.x-k8s.io/v1alpha3",
 		"kind":       "TalosConfigTemplate",
-		"metadata":   map[string]any{"name": "test"},
+		"metadata":   map[string]any{"name": name},
 		"spec": map[string]any{
 			"template": map[string]any{
 				"spec": spec,
@@ -29,6 +29,37 @@ func templateRaw(t *testing.T, spec map[string]any) runtime.RawExtension {
 	require.NoError(t, err)
 
 	return runtime.RawExtension{Raw: raw}
+}
+
+func templateRaw(t *testing.T, spec map[string]any) runtime.RawExtension {
+	t.Helper()
+
+	return templateRawNamed(t, "test", spec)
+}
+
+func TestTemplateRevision(t *testing.T) {
+	t.Parallel()
+
+	assert.Equal(t, "1", templateRevision("htz-ops-ml-runners-v1-a1b2c3d4"))
+	assert.Equal(t, "2", templateRevision("htz-ops-ml-runners-v2-deadbeef"))
+	assert.Equal(t, "1a", templateRevision("cluster-pool-v1a-01234567"))
+	assert.Equal(t, "", templateRevision("no-revision-here"))
+	assert.Equal(t, "", templateRevision("almost-v1-nothex12"))
+}
+
+func TestGenerationsDiffer(t *testing.T) {
+	t.Parallel()
+
+	assert.False(t, generationsDiffer(
+		"c-p-v1-aaaaaaaa",
+		"c-p-v1-bbbbbbbb",
+	), "same generation, different content hash")
+	assert.True(t, generationsDiffer(
+		"c-p-v1-aaaaaaaa",
+		"c-p-v2-aaaaaaaa",
+	), "generation bump")
+	assert.False(t, generationsDiffer("plain", "also-plain"), "unparseable names")
+	assert.False(t, generationsDiffer("c-p-v1-aaaaaaaa", "plain"), "one unparseable")
 }
 
 func TestClaimBootstrapTemplatePatch(t *testing.T) {
@@ -55,45 +86,30 @@ func TestClaimBootstrapTemplatePatch(t *testing.T) {
 			wantClaim: true,
 		},
 		{
-			name: "talosVersion change is not claimed",
+			name: "talosVersion change is claimed",
 			desiredSpec: map[string]any{
 				"generateType":     "worker",
 				"talosVersion":     "v1.14.0",
-				"strategicPatches": []any{"machine:\n  sysctls:\n    vm.swappiness: \"10\"\n"},
+				"strategicPatches": []any{"machine:\n  sysctls:\n    vm.swappiness: \"1\"\n"},
 			},
-			wantClaim: false,
+			wantClaim: true,
 		},
 		{
-			name: "generateType change is not claimed",
+			name: "hostname change is claimed",
 			desiredSpec: map[string]any{
-				"generateType":     "controlplane",
-				"talosVersion":     "v1.13.7",
-				"strategicPatches": []any{"machine:\n  sysctls:\n    vm.swappiness: \"10\"\n"},
+				"generateType": "worker",
+				"talosVersion": "v1.13.7",
+				"hostname":     map[string]any{"source": "MachineName"},
+				"strategicPatches": []any{
+					"machine:\n  sysctls:\n    vm.swappiness: \"1\"\n",
+				},
 			},
-			wantClaim: false,
-		},
-		{
-			name: "configPatches change is not claimed",
-			desiredSpec: map[string]any{
-				"generateType":     "worker",
-				"talosVersion":     "v1.13.7",
-				"strategicPatches": []any{"machine:\n  sysctls:\n    vm.swappiness: \"10\"\n"},
-				"configPatches":    []any{map[string]any{"op": "replace", "path": "/machine/time", "value": map[string]any{}}},
-			},
-			wantClaim: false,
+			wantClaim: true,
 		},
 		{
 			name:        "identical specs claim nothing",
 			desiredSpec: base,
 			wantClaim:   false,
-		},
-		{
-			name: "strategicPatches removal is claimed",
-			desiredSpec: map[string]any{
-				"generateType": "worker",
-				"talosVersion": "v1.13.7",
-			},
-			wantClaim: true,
 		},
 	} {
 		t.Run(tt.name, func(t *testing.T) {
@@ -107,14 +123,12 @@ func TestClaimBootstrapTemplatePatch(t *testing.T) {
 				return
 			}
 
-			// the patch must cover exactly spec.template.spec.strategicPatches
 			var decoded map[string]any
 			require.NoError(t, json.Unmarshal(patch, &decoded))
 
 			spec, found := nestedMap(decoded, "spec", "template", "spec")
 			require.True(t, found)
-			assert.Len(t, spec, 1)
-			assert.Contains(t, spec, "strategicPatches")
+			assert.Equal(t, tt.desiredSpec, spec)
 		})
 	}
 }
