@@ -224,7 +224,15 @@ func (r *TalosConfigReconciler) updateBootstrapData(ctx context.Context, scope *
 // it to the live node via the Talos API, then rewrites the bootstrap data
 // secret. Shared by the UpdateMachine runtime hook and the TalosConfig
 // controller's UpdateInProgress path (control-plane in-place via CACPPT).
+//
+// Applies are globally serialized with the UpdateMachine hook (see
+// SetMaxConcurrentInPlaceApplies) so CACPPT and MD in-place cannot fan out.
 func (r *TalosConfigReconciler) applyInPlace(ctx context.Context, scope *TalosConfigScope, machine *capiv1.Machine) error {
+	if err := acquireInPlaceApply(ctx); err != nil {
+		return err
+	}
+	defer releaseInPlaceApply()
+
 	rendered, err := r.renderBootstrapData(ctx, scope)
 	if err != nil {
 		return fmt.Errorf("render: %w", err)

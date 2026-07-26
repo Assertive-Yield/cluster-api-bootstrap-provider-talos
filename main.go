@@ -45,11 +45,12 @@ var (
 	webhookPort          int
 	watchFilterValue     string
 	webhookCertDir       string
-	enableInPlaceUpdates bool
-	inPlaceUpdatesPort   int
-	inPlaceApplyModeStr  string
-	managerOptions       = flags.ManagerOptions{}
-	logOptions           = logs.NewOptions()
+	enableInPlaceUpdates           bool
+	inPlaceUpdatesPort             int
+	inPlaceApplyModeStr            string
+	maxConcurrentInPlaceApplies    int
+	managerOptions                 = flags.ManagerOptions{}
+	logOptions                     = logs.NewOptions()
 )
 
 func InitFlags(fs *pflag.FlagSet) {
@@ -79,6 +80,9 @@ func InitFlags(fs *pflag.FlagSet) {
 	fs.StringVar(&inPlaceApplyModeStr, "in-place-apply-mode", "auto",
 		"Talos ApplyConfiguration mode for in-place updates: auto (reboot only if required), no-reboot, reboot, staged. Also used by the TalosConfig UpdateInProgress controller path.")
 
+	fs.IntVar(&maxConcurrentInPlaceApplies, "max-concurrent-in-place-applies", 1,
+		"Maximum number of concurrent Talos ApplyConfiguration operations for in-place updates (UpdateMachine hook + TalosConfig UpdateInProgress path). Default 1 serializes fleet-wide applies.")
+
 	flags.AddManagerOptions(fs, &managerOptions)
 
 	feature.MutableGates.AddFlag(fs)
@@ -104,7 +108,8 @@ func main() {
 	}
 
 	controllers.SetInPlaceApplyMode(applyMode)
-	setupLog.Info("in-place apply mode", "mode", applyMode.String())
+	controllers.SetMaxConcurrentInPlaceApplies(maxConcurrentInPlaceApplies)
+	setupLog.Info("in-place apply mode", "mode", applyMode.String(), "maxConcurrentApplies", controllers.MaxConcurrentInPlaceApplies())
 
 	// Machine and cluster operations can create enough events to trigger the event recorder spam filter
 	// Setting the burst size higher ensures all events will be recorded and submitted to the API

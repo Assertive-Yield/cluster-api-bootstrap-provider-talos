@@ -25,6 +25,7 @@ spec:
             - "--insecure-diagnostics=${CAPI_INSECURE_DIAGNOSTICS:=false}"
             - "--enable-in-place-updates=${TALOS_IN_PLACE_UPDATES:=false}"
             - "--in-place-apply-mode=${TALOS_IN_PLACE_APPLY_MODE:=auto}"
+            - "--max-concurrent-in-place-applies=${TALOS_MAX_CONCURRENT_IN_PLACE_APPLIES:=1}"
           image: controller:latest
           imagePullPolicy: Always
           name: manager

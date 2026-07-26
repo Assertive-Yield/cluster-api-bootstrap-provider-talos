@@ -222,8 +222,20 @@ func (h *InPlaceUpdateHandler) UpdateMachine(ctx context.Context, req *runtimeho
 		return
 	}
 
+	// Serialize Talos applies across the management cluster so a large MD
+	// (or many metal3 host MDs) cannot reboot the fleet in parallel.
+	if !tryAcquireInPlaceApply() {
+		resp.Status = runtimehooksv1.ResponseStatusSuccess
+		resp.RetryAfterSeconds = 30
+		resp.Message = fmt.Sprintf("in-place update queued (max concurrent applies=%d)", MaxConcurrentInPlaceApplies())
+
+		return
+	}
+
 	attempt, ok := h.state.startAttempt(key)
 	if !ok {
+		releaseInPlaceApply()
+
 		state := h.state.get(key)
 		h.state.delete(key)
 
@@ -233,7 +245,7 @@ func (h *InPlaceUpdateHandler) UpdateMachine(ctx context.Context, req *runtimeho
 		return
 	}
 
-	log.Info("starting in-place update attempt", "attempt", attempt)
+	log.Info("starting in-place update attempt", "attempt", attempt, "maxConcurrent", MaxConcurrentInPlaceApplies())
 
 	go h.runUpdate(key, scope, &machine)
 
@@ -249,6 +261,9 @@ func (h *InPlaceUpdateHandler) UpdateMachine(ctx context.Context, req *runtimeho
 // Timeout covers AUTO/REBOOT apply modes that may reboot the node before
 // config verification succeeds.
 func (h *InPlaceUpdateHandler) runUpdate(key string, scope *TalosConfigScope, machine *capiv1.Machine) {
+	// Slot was acquired by UpdateMachine; always free it when this goroutine ends.
+	defer releaseInPlaceApply()
+
 	// independent context: the hook request that spawned this returns immediately
 	ctx, cancel := context.WithTimeout(context.Background(), inPlaceApplyConvergeTimeout+2*time.Minute)
 	defer cancel()
