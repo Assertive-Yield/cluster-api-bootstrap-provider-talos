@@ -225,6 +225,9 @@ func (r *TalosConfigReconciler) updateBootstrapData(ctx context.Context, scope *
 // secret. Shared by the UpdateMachine runtime hook and the TalosConfig
 // controller's UpdateInProgress path (control-plane in-place via CACPPT).
 //
+// When machine.install.image differs from the live node, Apply upgrades the OS
+// first (Talos Upgrade A/B), then ApplyConfiguration for remaining config.
+//
 // Applies are globally serialized with the UpdateMachine hook (see
 // SetMaxConcurrentInPlaceApplies) so CACPPT and MD in-place cannot fan out.
 func (r *TalosConfigReconciler) applyInPlace(ctx context.Context, scope *TalosConfigScope, machine *capiv1.Machine) error {
@@ -233,17 +236,22 @@ func (r *TalosConfigReconciler) applyInPlace(ctx context.Context, scope *TalosCo
 	}
 	defer releaseInPlaceApply()
 
-	rendered, err := r.renderBootstrapData(ctx, scope)
+	// Detach from the short reconcile request so upgrade+apply can run to their
+	// own deadlines (still cancelled if the parent context is already done).
+	opCtx, cancel := context.WithTimeout(context.WithoutCancel(ctx), inPlaceOperationTimeout)
+	defer cancel()
+
+	rendered, err := r.renderBootstrapData(opCtx, scope)
 	if err != nil {
 		return fmt.Errorf("render: %w", err)
 	}
 
 	applier := newTalosAPIApplier(r.Client)
-	if err := applier.Apply(ctx, scope.Cluster, machine, []byte(rendered.BootstrapData)); err != nil {
+	if err := applier.Apply(opCtx, scope.Cluster, machine, []byte(rendered.BootstrapData)); err != nil {
 		return fmt.Errorf("apply: %w", err)
 	}
 
-	if err := r.updateBootstrapData(ctx, scope, []byte(rendered.BootstrapData)); err != nil {
+	if err := r.updateBootstrapData(opCtx, scope, []byte(rendered.BootstrapData)); err != nil {
 		return fmt.Errorf("bootstrap data secret: %w", err)
 	}
 

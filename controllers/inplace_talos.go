@@ -33,6 +33,17 @@ var inPlaceApplyMode = machineapi.ApplyConfigurationRequest_AUTO
 // spent waiting for apid after an AUTO/REBOOT reboot.
 const inPlaceApplyConvergeTimeout = 10 * time.Minute
 
+// inPlaceUpgradeTimeout bounds waiting for a Talos OS upgrade (installer pull,
+// A/B install, reboot) before ApplyConfiguration continues. Factory image
+// pulls on bare metal can be slow; keep this comfortably above typical
+// talosctl upgrade durations.
+const inPlaceUpgradeTimeout = 20 * time.Minute
+
+// inPlaceOperationTimeout is the outer budget for a full in-place update
+// (optional upgrade + apply + secret rewrite). Used by the UpdateMachine
+// background goroutine.
+const inPlaceOperationTimeout = inPlaceUpgradeTimeout + inPlaceApplyConvergeTimeout + 2*time.Minute
+
 // inPlaceApplier applies a fully rendered machine configuration to a live
 // node. Split behind an interface so the UpdateMachine hook can be tested
 // with a fake.
@@ -120,6 +131,27 @@ func (a *talosAPIApplier) Apply(ctx context.Context, cluster *capiv1.Cluster, ma
 		return nil
 	}
 
+	// ApplyConfiguration only updates machine config; it does not install a
+	// new OS. When machine.install.image changes, run Talos Upgrade first
+	// (A/B, no wipe of STATE/EPHEMERAL), then apply any remaining config.
+	upgraded, err := a.upgradeIfInstallImageChanged(ctx, c, nodeIP, live, desired)
+	if err != nil {
+		return err
+	}
+
+	if upgraded {
+		// Re-check after upgrade: image-only changes may already match;
+		// otherwise ApplyConfiguration covers remaining fields.
+		live, err = a.liveConfig(nodeCtx, c)
+		if err != nil {
+			return err
+		}
+
+		if bytes.Equal(live, desired) {
+			return nil
+		}
+	}
+
 	// AUTO: reboot only if the change requires it.
 	// NO_REBOOT: fail if a reboot would be required.
 	// REBOOT: always reboot after apply.
@@ -151,6 +183,126 @@ func (a *talosAPIApplier) Apply(ctx context.Context, cluster *capiv1.Cluster, ma
 	}
 
 	return nil
+}
+
+// upgradeIfInstallImageChanged runs talos Upgrade when desired machine.install.image
+// differs from the live node. Returns upgraded=true when Upgrade was invoked and
+// the live install image converged. No-op when images match or desired is empty.
+//
+// Upgrade A/B-installs the OS from the installer image and reboots; it does
+// not wipe STATE/EPHEMERAL. stage=false starts immediately; force=false keeps
+// Talos safety checks (e.g. etcd).
+func (a *talosAPIApplier) upgradeIfInstallImageChanged(
+	ctx context.Context,
+	c *talosclient.Client,
+	nodeIP string,
+	live, desired []byte,
+) (bool, error) {
+	desiredImage, err := installImageFromConfig(desired)
+	if err != nil {
+		return false, fmt.Errorf("failed to read desired install image: %w", err)
+	}
+
+	liveImage, err := installImageFromConfig(live)
+	if err != nil {
+		return false, fmt.Errorf("failed to read live install image: %w", err)
+	}
+
+	if !installImageChanged(liveImage, desiredImage) {
+		return false, nil
+	}
+
+	nodeCtx := talosclient.WithNode(ctx, nodeIP)
+
+	// Upgrade RPC often returns before reboot completes, or fails when apid
+	// drops mid-flight — same pattern as ApplyConfiguration + converge.
+	_, upgradeErr := c.Upgrade(nodeCtx, desiredImage, false /* stage */, false /* force */)
+
+	if err := a.waitInstallImage(ctx, c, nodeIP, desiredImage); err != nil {
+		if upgradeErr != nil {
+			return false, fmt.Errorf("upgrade to %s failed on node %s: %w (wait: %v)",
+				desiredImage, nodeIP, upgradeErr, err)
+		}
+
+		return false, fmt.Errorf("upgrade to %s did not converge on node %s: %w",
+			desiredImage, nodeIP, err)
+	}
+
+	return true, nil
+}
+
+// installImageChanged reports whether desired install image should trigger Upgrade.
+// Empty desired image is ignored (no upgrade with an empty ref).
+func installImageChanged(liveImage, desiredImage string) bool {
+	if desiredImage == "" {
+		return false
+	}
+
+	return liveImage != desiredImage
+}
+
+// installImageFromConfig returns machine.install.image from normalized config bytes.
+func installImageFromConfig(raw []byte) (string, error) {
+	provider, err := configloader.NewFromBytes(raw)
+	if err != nil {
+		return "", err
+	}
+
+	if provider.Machine() == nil {
+		return "", nil
+	}
+
+	return provider.Machine().Install().Image(), nil
+}
+
+// waitInstallImage polls until live machine.install.image matches desired or
+// the upgrade deadline expires. Tolerates transient apid unavailability during
+// the upgrade reboot.
+func (a *talosAPIApplier) waitInstallImage(
+	ctx context.Context,
+	c *talosclient.Client,
+	nodeIP string,
+	desiredImage string,
+) error {
+	deadline := time.Now().Add(inPlaceUpgradeTimeout)
+	nodeCtx := talosclient.WithNode(ctx, nodeIP)
+
+	var lastErr error
+
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+
+		if time.Now().After(deadline) {
+			if lastErr != nil {
+				return fmt.Errorf("timed out after %s: %w", inPlaceUpgradeTimeout, lastErr)
+			}
+
+			return fmt.Errorf("timed out after %s waiting for install image %q on %s",
+				inPlaceUpgradeTimeout, desiredImage, nodeIP)
+		}
+
+		live, err := a.liveConfig(nodeCtx, c)
+		if err != nil {
+			lastErr = err
+		} else {
+			img, imgErr := installImageFromConfig(live)
+			if imgErr != nil {
+				lastErr = imgErr
+			} else if img == desiredImage {
+				return nil
+			} else {
+				lastErr = fmt.Errorf("live install image %q still differs from %q", img, desiredImage)
+			}
+		}
+
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(5 * time.Second):
+		}
+	}
 }
 
 // waitConfigConverged polls live machine config until it matches desired or
