@@ -212,14 +212,14 @@ CABPT updates endpoints in the `talosconfig` based on control plane `Machine` ad
 ### Operation
 
 CABPT reconciles `TalosConfig` resources.
-Once `TalosConfig` and its associated `Machine` are ready, CABPT generates machine configuration and stores it in the `<machine>-bootstrap-data` Secret.
+Once `TalosConfig` and its associated `Machine` are ready, CABPT generates machine configuration and stores it in the `<machine>` Secret (same name as the Machine / bootstrap ConfigRef, matching CABPK).
 Kubernetes cluster CA is stored in the `<cluster>-ca` Secret.
 Cluster-wide shared secrets are stored in the `<cluster>-talos` Secret.
 Client-side Talos API configuration is stored in the `<cluster>-talosconfig` Secret.
 
 As part of its operation, CABPT sets a number of Conditions on the `TalosConfig/Status` resource:
 
-- `DataSecretAvailable`: CABPT generated machine configuration in `<machine>-bootstrap-data` Secret, CABPT unblocks infrastructure provider to boot the `Machine`.
+- `DataSecretAvailable`: CABPT generated machine configuration in the `<machine>` Secret, CABPT unblocks infrastructure provider to boot the `Machine`.
 - `ClientConfigAvailableCondition`: CABPT generated Talos client configuration in `<cluster>-talosconfig` Secret.
 
 ```shell
@@ -235,7 +235,7 @@ Status:
     Last Transition Time:  2021-10-25T20:54:09Z
     Status:                True
     Type:                  DataSecretAvailable
-  Data Secret Name:        cp-0-bootstrap-data
+  Data Secret Name:        cp-0
 ```
 
 If CABPT fails to perform its operations, it stores error message for the respective Condition.

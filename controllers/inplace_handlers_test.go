@@ -110,7 +110,7 @@ func TestUpdateMachineLifecycle(t *testing.T) {
 	cluster := testCluster("test-cluster")
 	machine := testMachine(cluster.Name)
 	bootstrapData := &corev1.Secret{
-		ObjectMeta: metav1.ObjectMeta{Name: machine.Name + "-bootstrap-data", Namespace: "default"},
+		ObjectMeta: metav1.ObjectMeta{Name: machine.Name, Namespace: "default"},
 		Data:       map[string][]byte{"value": []byte("old")},
 	}
 
@@ -142,7 +142,7 @@ func TestUpdateMachineLifecycle(t *testing.T) {
 
 	// bootstrap data secret was rewritten with the applied config
 	updated := &corev1.Secret{}
-	require.NoError(t, h.client.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: machine.Name + "-bootstrap-data"}, updated))
+	require.NoError(t, h.client.Get(t.Context(), client.ObjectKey{Namespace: "default", Name: machine.Name}, updated))
 	assert.Equal(t, applied, updated.Data["value"])
 }
 

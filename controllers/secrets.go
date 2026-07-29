@@ -166,27 +166,44 @@ func (r *TalosConfigReconciler) writeK8sCASecret(ctx context.Context, scope *Tal
 	return nil
 }
 
+// bootstrapDataSecretName is the secret CAPM3/BMO attach to BareMetalHost.spec.userData.
+//
+// Named after the Machine (same as the TalosConfig / bootstrap ConfigRef), matching
+// CABPK. CAPM3 often latches userData to ConfigRef.Name before DataSecretName is
+// set; the old "<machine>-bootstrap-data" suffix made BMO look up a secret that
+// never matched that reference.
+//
+// The legacy "<owner>-bootstrap-data" name is still accepted when already present
+// so upgraded controllers keep serving existing Machines until they roll.
+func bootstrapDataSecretName(ownerName string) string {
+	return ownerName
+}
+
+func legacyBootstrapDataSecretName(ownerName string) string {
+	return ownerName + "-bootstrap-data"
+}
+
 // writeBootstrapData creates a new secret with the data passed in as input
 func (r *TalosConfigReconciler) writeBootstrapData(ctx context.Context, scope *TalosConfigScope, data []byte) (string, error) {
-	// Create bootstrap secret only if it doesn't already exist
 	ownerName := scope.ConfigOwner.GetName()
-	dataSecretName := ownerName + "-bootstrap-data"
+	primary := bootstrapDataSecretName(ownerName)
+	legacy := legacyBootstrapDataSecretName(ownerName)
 
-	r.Log.Info("handling bootstrap data for ", "owner", ownerName)
+	r.Log.Info("handling bootstrap data for ", "owner", ownerName, "secret", primary)
 
-	_, err := r.fetchSecret(ctx, scope.Config, dataSecretName)
-	if err == nil {
-		return dataSecretName, nil
-	}
-
-	if !k8serrors.IsNotFound(err) {
-		return dataSecretName, err
+	// Prefer an already-created secret under either name.
+	for _, name := range []string{primary, legacy} {
+		if _, err := r.fetchSecret(ctx, scope.Config, name); err == nil {
+			return name, nil
+		} else if !k8serrors.IsNotFound(err) {
+			return name, err
+		}
 	}
 
 	certSecret := &corev1.Secret{
 		ObjectMeta: metav1.ObjectMeta{
 			Namespace: scope.Config.Namespace,
-			Name:      dataSecretName,
+			Name:      primary,
 			Labels: map[string]string{
 				capiv1.ClusterNameLabel: scope.Cluster.Name,
 			},
@@ -194,30 +211,59 @@ func (r *TalosConfigReconciler) writeBootstrapData(ctx context.Context, scope *T
 				*metav1.NewControllerRef(scope.Config, bootstrapv1alpha3.GroupVersion.WithKind("TalosConfig")),
 			},
 		},
+		// cluster.x-k8s.io/secret + format match CABPK so CAPM3/BMO treat this
+		// like a standard CAPI bootstrap secret.
+		Type: capiv1.ClusterSecretType,
 		Data: map[string][]byte{
-			"value": data,
+			"value":  data,
+			"format": []byte("cloud-config"),
 		},
 	}
 
-	err = r.Client.Create(ctx, certSecret)
+	if err := r.Client.Create(ctx, certSecret); err != nil {
+		return primary, err
+	}
 
-	return dataSecretName, err
+	return primary, nil
 }
 
 // updateBootstrapData rewrites the machine's bootstrap data secret after an
 // in-place apply, so a reprovision of the same Machine boots with the
 // configuration that is actually applied to the node.
 func (r *TalosConfigReconciler) updateBootstrapData(ctx context.Context, scope *TalosConfigScope, data []byte) error {
-	dataSecretName := scope.ConfigOwner.GetName() + "-bootstrap-data"
+	ownerName := scope.ConfigOwner.GetName()
+	names := []string{bootstrapDataSecretName(ownerName), legacyBootstrapDataSecretName(ownerName)}
 
-	secret, err := r.fetchSecret(ctx, scope.Config, dataSecretName)
-	if err != nil {
-		return fmt.Errorf("failed to fetch bootstrap data secret %s: %w", dataSecretName, err)
+	var lastErr error
+	for _, name := range names {
+		secret, err := r.fetchSecret(ctx, scope.Config, name)
+		if k8serrors.IsNotFound(err) {
+			continue
+		}
+		if err != nil {
+			return fmt.Errorf("failed to fetch bootstrap data secret %s: %w", name, err)
+		}
+
+		if secret.Data == nil {
+			secret.Data = map[string][]byte{}
+		}
+		secret.Data["value"] = data
+		if _, ok := secret.Data["format"]; !ok {
+			secret.Data["format"] = []byte("cloud-config")
+		}
+
+		if err := r.Client.Update(ctx, secret); err != nil {
+			return fmt.Errorf("failed to update bootstrap data secret %s: %w", name, err)
+		}
+
+		return nil
 	}
 
-	secret.Data["value"] = data
+	if lastErr == nil {
+		lastErr = fmt.Errorf("bootstrap data secret not found for %s (tried %v)", ownerName, names)
+	}
 
-	return r.Client.Update(ctx, secret)
+	return lastErr
 }
 
 // applyInPlace re-renders the machine configuration from the scope and applies
